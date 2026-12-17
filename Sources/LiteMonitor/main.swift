@@ -1,9 +1,14 @@
 // LiteMonitor — indikator sistem ringan untuk menu bar macOS
 // Build: ./scripts/build.sh  (butuh Xcode Command Line Tools)
+// Sejak 1.4.0 tampilan & pengaturannya mengikuti indikator MoleApp (khusus fitur monitor):
+// 4 gaya indikator (teks 2 baris, teks ringkas, glyph baris, glyph tunggal) di MenuBarGlyph.swift,
+// popover klik kiri di Popover.swift, dan jendela Pengaturan (halaman admin) di Settings.swift.
+// File ini tetap memegang sampler, render teks, updater, dan AppDelegate.
 
 import Cocoa
 import IOKit.ps
 import ServiceManagement
+import SwiftUI
 
 // MARK: - Pengambil data (sampler)
 
@@ -85,7 +90,13 @@ final class NetSampler {
     }
 }
 
-struct DiskInfo { let name: String; let used: Int64; let total: Int64 }
+struct DiskInfo: Equatable {
+    let name: String; let used: Int64; let total: Int64
+    var free: Int64 { max(0, total - used) }
+    var percent: Double { total > 0 ? Double(used) / Double(total) * 100 : 0 }
+    /// Pengganti saat disk tidak terbaca (total 0 → kolom SSD disembunyikan di mode teks)
+    static let unknown = DiskInfo(name: "Disk", used: 0, total: 0)
+}
 
 func diskInfo() -> DiskInfo? {
     let keys: Set<URLResourceKey> = [.volumeNameKey, .volumeTotalCapacityKey,
@@ -96,7 +107,7 @@ func diskInfo() -> DiskInfo? {
     return DiskInfo(name: v.volumeName ?? "Disk", used: Int64(total) - avail, total: Int64(total))
 }
 
-struct Battery { let percent: Int; let charging: Bool; let charged: Bool; let onAC: Bool }
+struct Battery: Equatable { let percent: Int; let charging: Bool; let charged: Bool; let onAC: Bool }
 
 func batteryInfo() -> Battery? {
     guard let blob = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
@@ -123,6 +134,18 @@ func fmtRate(_ b: Double, short: Bool) -> String {
 }
 func gib(_ b: UInt64) -> Double { Double(b) / 1_073_741_824 }   // memori (biner)
 func gbDec(_ b: Int64) -> Double { Double(b) / 1_000_000_000 }   // disk (desimal, sama seperti Finder)
+
+/// Ukuran byte untuk tooltip, popover, dan daftar proses (contoh "6.7 GB", "512.0 MB")
+func formatBytes(_ bytes: Int64) -> String {
+    let b = Double(max(0, bytes))
+    if b >= 1_000_000_000 { return String(format: "%.1f GB", b / 1_073_741_824) }
+    if b >= 1_000_000 { return String(format: "%.1f MB", b / 1_048_576) }
+    if b >= 1_000 { return String(format: "%.0f KB", b / 1024) }
+    return "\(Int64(b)) B"
+}
+
+/// Kecepatan jaringan versi panjang untuk tooltip & popover
+func formatNetRate(_ b: Double) -> String { fmtRate(b, short: false) }
 
 // MARK: - Render gambar menu bar
 
@@ -194,6 +217,259 @@ func renderCompact(_ items: [CompactItem]) -> NSImage {
     return img
 }
 
+// MARK: - Pengaturan indikator (dibaca/ditulis di satu tempat)
+
+/// Pilihan interval update yang ditawarkan menu klik kanan dan Pengaturan > Indikator
+let indicatorIntervals: [Double] = [1.0, 2.0, 5.0]
+
+/// Dikirim halaman Pengaturan / menu klik kanan setelah mengubah UserDefaults supaya menu bar langsung ikut berubah
+extension Notification.Name {
+    static let indicatorSettingsChanged = Notification.Name("id.local.litemonitor.indicatorSettingsChanged")
+}
+
+/// Metrik di menu bar (kunci UserDefaults sama dengan versi sebelumnya: showCPU, showRAM, …)
+/// plus gaya indikator, urutan, interval, dan pengaturan glyph.
+struct IndicatorPrefs: Equatable {
+    var cpu = true, mem = true, disk = false, net = true, bat = false
+    var style: IndicatorStyle = .text2
+    var order: [MetricKind] = MetricKind.allCases
+    var interval: Double = 2.0
+    var glyph = GlyphPrefs()
+    /// Klik kiri membuka menu (perilaku lama) alih-alih popover
+    var leftClickMenu = false
+
+    var compact: Bool { style == .compact }
+
+    /// Kunci UserDefaults lama per metrik (dipertahankan supaya pengaturan pengguna tidak hilang)
+    static func key(_ k: MetricKind) -> String {
+        switch k {
+        case .cpu: return "showCPU"
+        case .mem: return "showRAM"
+        case .disk: return "showDisk"
+        case .net: return "showNet"
+        case .bat: return "showBat"
+        }
+    }
+
+    func isOn(_ k: MetricKind) -> Bool {
+        switch k {
+        case .cpu: return cpu
+        case .mem: return mem
+        case .disk: return disk
+        case .net: return net
+        case .bat: return bat
+        }
+    }
+
+    mutating func set(_ k: MetricKind, _ on: Bool) {
+        switch k {
+        case .cpu: cpu = on
+        case .mem: mem = on
+        case .disk: disk = on
+        case .net: net = on
+        case .bat: bat = on
+        }
+    }
+
+    var enabledInOrder: [MetricKind] { order.filter { isOn($0) } }
+
+    /// Nilai bawaan (didaftarkan AppDelegate; tombol "Kembalikan bawaan" menghapus kunci-kunci ini)
+    static let registeredDefaults: [String: Any] = [
+        "showCPU": true,
+        "showRAM": true,
+        "showDisk": false,
+        "showNet": true,
+        "showBat": false,
+        "interval": 2.0,
+        "indicatorStyle": IndicatorStyle.text2.rawValue,
+        "indicatorOrder": MetricKind.allCases.map(\.rawValue).joined(separator: ","),
+        "leftClickMenu": false,
+        "glyphRing": MetricKind.cpu.rawValue,
+        "glyphCenter": MetricKind.net.rawValue,
+        "glyphDots": MetricKind.mem.rawValue,
+        "glyphMemIcon": GlyphIcon.lanes.rawValue,
+        "glyphNetIcon": GlyphIcon.fan.rawValue,
+        "glyphRowLayout": GlyphLayout.single.rawValue,
+        "glyphCPUIcon": GlyphIcon.ring.rawValue,
+        "glyphBatIcon": GlyphIcon.batH.rawValue,
+        "glyphCPUMode": "percent",
+        "glyphMemMode": "percent",
+        "glyphDiskMode": "used",
+        "glyphNetDirection": NetDirection.down.rawValue,
+        "glyphNetPreset": "home",
+        "glyphBolt": true,
+        "glyphNumbers": "",
+        "warnColors": true,
+        "warnBattery": 20,
+        "warnDisk": 10,
+        "warnCPUOn": false,
+        "warnCPU": 90,
+        "glyphSize": "standard",
+        "glyphSpacing": "normal",
+        "clickRegions": true,
+        "regionTooltips": true
+    ]
+
+    /// Versi lama (≤ 1.3.1) menyimpan mode tampilan sebagai `compact` (Bool). Dipanggil sebelum
+    /// register(defaults:) supaya hanya nilai yang benar-benar tersimpan yang dibaca.
+    static func migrateLegacy(_ d: UserDefaults = .standard) {
+        guard d.object(forKey: "indicatorStyle") == nil, d.object(forKey: "compact") != nil else { return }
+        d.set((d.bool(forKey: "compact") ? IndicatorStyle.compact : .text2).rawValue, forKey: "indicatorStyle")
+        d.removeObject(forKey: "compact")
+    }
+
+    private static func kind(_ s: String?) -> MetricKind? { s.flatMap(MetricKind.init(rawValue:)) }
+
+    static func load(_ d: UserDefaults = .standard) -> IndicatorPrefs {
+        var p = IndicatorPrefs()
+        for k in MetricKind.allCases { p.set(k, d.bool(forKey: key(k))) }
+        p.style = IndicatorStyle(rawValue: d.string(forKey: "indicatorStyle") ?? "") ?? .text2
+        // Urutan: buang nilai tak dikenal/ganda, metrik yang hilang ditambahkan di akhir
+        var order: [MetricKind] = []
+        for k in (d.string(forKey: "indicatorOrder") ?? "").split(separator: ",").compactMap({ MetricKind(rawValue: String($0)) })
+        where !order.contains(k) {
+            order.append(k)
+        }
+        p.order = order + MetricKind.allCases.filter { !order.contains($0) }
+        p.interval = max(1.0, d.double(forKey: "interval"))
+        p.leftClickMenu = d.bool(forKey: "leftClickMenu")
+
+        var g = GlyphPrefs()
+        if let r = kind(d.string(forKey: "glyphRing")), GlyphPrefs.ringOptions.contains(r) { g.ring = r }
+        g.center = kind(d.string(forKey: "glyphCenter")).flatMap { GlyphPrefs.centerOptions.contains($0) ? $0 : nil }
+        g.dots = kind(d.string(forKey: "glyphDots")).flatMap { GlyphPrefs.dotsOptions.contains($0) ? $0 : nil }
+        if let i = GlyphIcon(rawValue: d.string(forKey: "glyphMemIcon") ?? ""), GlyphPrefs.memIconOptions.contains(i) { g.memIcon = i }
+        if let i = GlyphIcon(rawValue: d.string(forKey: "glyphNetIcon") ?? ""), GlyphPrefs.netIconOptions.contains(i) { g.netIcon = i }
+        g.rowLayout = GlyphLayout(rawValue: d.string(forKey: "glyphRowLayout") ?? "") ?? .single
+        if let i = GlyphIcon(rawValue: d.string(forKey: "glyphCPUIcon") ?? ""), GlyphPrefs.cpuIconOptions.contains(i) { g.cpuIcon = i }
+        if let i = GlyphIcon(rawValue: d.string(forKey: "glyphBatIcon") ?? ""), GlyphPrefs.batIconOptions.contains(i) { g.batIcon = i }
+        g.cpuShowsNumber = d.string(forKey: "glyphCPUMode") == "number"
+        g.memShowsNumber = d.string(forKey: "glyphMemMode") == "number"
+        g.diskShowsFree = d.string(forKey: "glyphDiskMode") == "free"
+        g.netDirection = NetDirection(rawValue: d.string(forKey: "glyphNetDirection") ?? "") ?? .down
+        g.netFast = d.string(forKey: "glyphNetPreset") == "fast"
+        g.bolt = d.bool(forKey: "glyphBolt")
+        g.numbers = Set((d.string(forKey: "glyphNumbers") ?? "").split(separator: ",").compactMap { MetricKind(rawValue: String($0)) })
+        g.warnColors = d.bool(forKey: "warnColors")
+        g.warnBattery = min(50, max(5, d.integer(forKey: "warnBattery")))
+        g.warnDisk = min(30, max(1, d.integer(forKey: "warnDisk")))
+        g.warnCPUOn = d.bool(forKey: "warnCPUOn")
+        g.warnCPU = min(100, max(50, d.integer(forKey: "warnCPU")))
+        g.small = d.string(forKey: "glyphSize") == "small"
+        g.tight = d.string(forKey: "glyphSpacing") == "tight"
+        g.clickRegions = d.bool(forKey: "clickRegions")
+        g.tooltips = d.bool(forKey: "regionTooltips")
+        p.glyph = g
+        return p
+    }
+
+    func save(_ d: UserDefaults = .standard) {
+        for k in MetricKind.allCases { d.set(isOn(k), forKey: IndicatorPrefs.key(k)) }
+        d.set(interval, forKey: "interval")
+        d.set(style.rawValue, forKey: "indicatorStyle")
+        d.set(order.map(\.rawValue).joined(separator: ","), forKey: "indicatorOrder")
+        d.set(leftClickMenu, forKey: "leftClickMenu")
+        d.set(glyph.ring.rawValue, forKey: "glyphRing")
+        d.set(glyph.center?.rawValue ?? "none", forKey: "glyphCenter")
+        d.set(glyph.dots?.rawValue ?? "none", forKey: "glyphDots")
+        d.set(glyph.memIcon.rawValue, forKey: "glyphMemIcon")
+        d.set(glyph.netIcon.rawValue, forKey: "glyphNetIcon")
+        d.set(glyph.rowLayout.rawValue, forKey: "glyphRowLayout")
+        d.set(glyph.cpuIcon.rawValue, forKey: "glyphCPUIcon")
+        d.set(glyph.batIcon.rawValue, forKey: "glyphBatIcon")
+        d.set(glyph.cpuShowsNumber ? "number" : "percent", forKey: "glyphCPUMode")
+        d.set(glyph.memShowsNumber ? "number" : "percent", forKey: "glyphMemMode")
+        d.set(glyph.diskShowsFree ? "free" : "used", forKey: "glyphDiskMode")
+        d.set(glyph.netDirection.rawValue, forKey: "glyphNetDirection")
+        d.set(glyph.netFast ? "fast" : "home", forKey: "glyphNetPreset")
+        d.set(glyph.bolt, forKey: "glyphBolt")
+        d.set(MetricKind.allCases.filter { glyph.numbers.contains($0) }.map(\.rawValue).joined(separator: ","), forKey: "glyphNumbers")
+        d.set(glyph.warnColors, forKey: "warnColors")
+        d.set(glyph.warnBattery, forKey: "warnBattery")
+        d.set(glyph.warnDisk, forKey: "warnDisk")
+        d.set(glyph.warnCPUOn, forKey: "warnCPUOn")
+        d.set(glyph.warnCPU, forKey: "warnCPU")
+        d.set(glyph.small ? "small" : "standard", forKey: "glyphSize")
+        d.set(glyph.tight ? "tight" : "normal", forKey: "glyphSpacing")
+        d.set(glyph.clickRegions, forKey: "clickRegions")
+        d.set(glyph.tooltips, forKey: "regionTooltips")
+    }
+}
+
+/// Isi indikator: kolom (mode 2 baris), item (mode ringkas), dan `key` teks yang tampil.
+/// `key` dipakai untuk melewati render ulang gambar saat angka di menu bar tidak berubah.
+/// Gaya glyph digambar GlyphRenderer; `key`-nya berisi level terkuantisasi, bukan angka mentah.
+/// Dipakai menu bar dan pratinjau di halaman Pengaturan.
+struct IndicatorLayout {
+    let cols: [Col]
+    let items: [CompactItem]
+    let key: String
+    let prefs: IndicatorPrefs
+    let values: MetricValues
+    let dark: Bool
+
+    var isEmpty: Bool { prefs.style == .glyphSingle ? false : cols.isEmpty }
+
+    init(_ p: IndicatorPrefs, _ v: MetricValues, dark: Bool = false) {
+        var cols: [Col] = []
+        var items: [CompactItem] = []
+
+        // Kolom dibangun mengikuti urutan dari Pengaturan
+        for k in p.enabledInOrder {
+            switch k {
+            case .cpu:
+                let val = String(format: "%.0f%%", v.cpu)
+                cols.append(Col(top: "CPU", bottom: val, topIsLabel: true, template: "99%"))
+                items.append(CompactItem(symbol: "cpu", text: val, template: "99%"))
+            case .mem:
+                let val = String(format: "%.0f%%", v.memPercent)
+                cols.append(Col(top: "RAM", bottom: val, topIsLabel: true, template: "99%"))
+                items.append(CompactItem(symbol: "memorychip", text: val, template: "99%"))
+            case .disk:
+                guard v.disk.total > 0 else { continue }
+                let val = String(format: "%.0fGB", gbDec(v.disk.free)) // sisa ruang
+                cols.append(Col(top: "SSD", bottom: val, topIsLabel: true, template: "")) // jarang berubah → tanpa kunci lebar
+                items.append(CompactItem(symbol: "internaldrive", text: val, template: "")) // jarang berubah → tanpa kunci lebar
+            case .net:
+                let up = fmtRate(v.up, short: true), dn = fmtRate(v.down, short: true)
+                cols.append(Col(top: "↑" + up, bottom: "↓" + dn, topIsLabel: false, template: "↓999.9K"))
+                items.append(CompactItem(symbol: "arrow.up.arrow.down", text: "↓" + dn, template: "↓99.9K")) // template lebih pendek supaya tidak ada ruang kosong besar sebelum baterai
+            case .bat:
+                guard let b = v.bat else { continue }
+                let val = (b.onAC ? "⚡" : "") + "\(b.percent)%"
+                cols.append(Col(top: "BAT", bottom: val, topIsLabel: true, template: "⚡99%"))
+                items.append(CompactItem(symbol: b.onAC ? "battery.100.bolt" : "battery.100",
+                                         text: "\(b.percent)%", template: "99%"))
+            }
+        }
+
+        self.cols = cols
+        self.items = items
+        self.prefs = p
+        self.values = v
+        self.dark = dark
+        switch p.style {
+        case .compact:
+            key = "c|" + items.map { $0.symbol + ":" + $0.text }.joined(separator: "|")
+        case .text2:
+            key = "f|" + cols.map { $0.top + "/" + $0.bottom }.joined(separator: "|")
+        case .glyphRow, .glyphSingle:
+            key = GlyphRenderer.key(p, v, dark: dark)
+        }
+    }
+
+    /// nil kalau semua metrik dimatikan (pemanggil menampilkan ikon kecil)
+    func render() -> IndicatorRender? {
+        switch prefs.style {
+        case .glyphRow, .glyphSingle:
+            return GlyphRenderer.render(prefs, values, dark: dark)
+        case .text2, .compact:
+            guard !cols.isEmpty else { return nil }
+            return IndicatorRender(image: prefs.compact ? renderCompact(items) : renderFull(cols), regions: [])
+        }
+    }
+}
+
 // MARK: - Update (cek rilis terbaru di GitHub Releases)
 
 final class Updater: NSObject {
@@ -241,6 +517,8 @@ final class Updater: NSObject {
         menuItem.isEnabled = true
         if let l = latest, hasUpdate { menuItem.title = "Update tersedia: \(l.version)…" }
         else { menuItem.title = "Cek pembaruan…" }
+        // ditampilkan juga di popover dan Pengaturan > Aplikasi
+        LiveMetrics.shared.updateVersion = hasUpdate ? latest?.version : nil
     }
 
     /// Ambil info rilis terbaru; done(true) kalau berhasil (dipanggil di main thread)
@@ -366,7 +644,7 @@ final class Updater: NSObject {
 
 // MARK: - Aplikasi
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSViewToolTipOwner, NSPopoverDelegate, NSWindowDelegate {
     let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let menu = NSMenu()
     let d = UserDefaults.standard
@@ -377,6 +655,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var timer: Timer?
     var tick = 0
     var menuOpen = false
+    /// Token beginActivity supaya App Nap tidak menunda timer indikator (lihat applicationDidFinishLaunching)
+    var napActivity: NSObjectProtocol?
+
+    /// Pengaturan indikator di-cache; dibaca ulang hanya saat Pengaturan berubah (bukan tiap tick)
+    var prefs = IndicatorPrefs()
+    /// Teks/level indikator terakhir yang digambar; sama → gambar NSImage lama dipakai lagi
+    var lastBarKey: String?
+    /// Bagian glyph yang bisa diklik/di-hover (koordinat gambar) dan ukuran gambar terakhir
+    var regions: [GlyphRegion] = []
+    var barImageSize: NSSize = .zero
 
     // nilai terakhir
     var cpuPct = 0.0
@@ -385,36 +673,96 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var disk: DiskInfo?
     var bat: Battery?
 
+    // Popover ringkas untuk klik kiri (klik kanan tetap membuka menu lengkap)
+    lazy var popover: NSPopover = {
+        let p = NSPopover()
+        p.behavior = .transient
+        p.animates = true
+        p.delegate = self
+        let actions = PopoverActions(
+            openSettings: { [weak self] in self?.openSettings() },
+            openActivityMonitor: { [weak self] in
+                self?.popover.performClose(nil)
+                self?.openActivityMonitor()
+            },
+            checkUpdate: { [weak self] in
+                self?.popover.performClose(nil)
+                self?.updater.checkNow()
+            },
+            quit: { NSApp.terminate(nil) }
+        )
+        p.contentViewController = NSHostingController(rootView: PopoverView(actions: actions))
+        self.popoverLoaded = true
+        return p
+    }()
+    var popoverLoaded = false
+    // klik di luar popover (indikator lain / aplikasi lain / desktop) → tutup
+    var outsideClickMonitor: Any?
+    var popoverLastClose = Date.distantPast
+
+    /// Jendela Pengaturan (halaman admin indikator & popover), dibuat saat pertama dibuka
+    var settingsWindow: NSWindow?
+    var settingsVisible: Bool {
+        guard let w = settingsWindow else { return false }
+        return w.isVisible && w.occlusionState.contains(.visible)
+    }
+
     // baris info di menu
     let cpuRow = NSMenuItem(), memRow = NSMenuItem(), diskRow = NSMenuItem()
     let netRow = NSMenuItem(), batRow = NSMenuItem()
 
-    // item pengaturan
-    let metrics: [(key: String, title: String)] = [
-        ("showCPU", "CPU"), ("showRAM", "RAM"), ("showDisk", "SSD"),
-        ("showNet", "Jaringan"), ("showBat", "Baterai")]
+    // item pengaturan (pengaturan lengkap ada di jendela Pengaturan; menu ini jalan pintas yang sinkron)
     var metricItems: [NSMenuItem] = []
+    var styleItems: [NSMenuItem] = []
     var intervalItems: [NSMenuItem] = []
-    let compactItem = NSMenuItem(title: "Mode ringkas (1 baris)", action: #selector(AppDelegate.toggleCompact), keyEquivalent: "")
     let loginItem = NSMenuItem(title: "Buka saat login", action: #selector(AppDelegate.toggleLogin), keyEquivalent: "")
 
     func applicationDidFinishLaunching(_ n: Notification) {
-        d.register(defaults: ["showCPU": true, "showRAM": true, "showDisk": false,
-                              "showNet": true, "showBat": false,
-                              "compact": false, "interval": 2.0])
+        // `compact` lama → `indicatorStyle`; harus sebelum register supaya hanya nilai tersimpan yang dibaca
+        IndicatorPrefs.migrateLegacy(d)
+        d.register(defaults: IndicatorPrefs.registeredDefaults)
+        // register() menggabungkan, jadi bawaan indikator di atas tetap ada
+        d.register(defaults: PopoverPrefs.registeredDefaults)
+        prefs = IndicatorPrefs.load(d)
+
         statusItem.autosaveName = "LiteMonitor" // posisi ikon diingat
-        statusItem.button?.imagePosition = .imageOnly
+        if let btn = statusItem.button {
+            btn.imagePosition = .imageOnly
+            // Klik kiri: popover ringkas; klik kanan (atau Control-klik): menu lengkap
+            btn.target = self
+            btn.action = #selector(statusItemClicked(_:))
+            btn.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
         buildMenu()
-        statusItem.menu = menu
+        // Menu bar aplikasi (di samping logo Apple) yang tampil saat jendela Pengaturan terbuka
+        buildMainMenu()
+
+        // Perubahan dari jendela Pengaturan / menu klik kanan
+        NotificationCenter.default.addObserver(self, selector: #selector(indicatorSettingsChanged),
+                                               name: .indicatorSettingsChanged, object: nil)
+
         _ = cpu.sample(); _ = net.sample() // sampel awal (baseline)
         refresh(full: true)
+        // Aplikasi menu bar (LSUIElement) tanpa jendela terlihat dianggap "idle" oleh macOS sehingga kena
+        // App Nap: timer ditunda sampai belasan detik, jadi angka di menu bar tertinggal lalu "lompat"
+        // saat ikon diklik. Opsi ini mencegah App Nap tanpa menahan Mac untuk tidur.
+        napActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep],
+            reason: "Indikator menu bar memperbarui metrik secara real-time"
+        )
         startTimer()
         updater.start()
+
+        // --settings: buka jendela Pengaturan saat start; --popover: buka popover (untuk tangkapan layar)
+        if CommandLine.arguments.contains("--settings") { openSettings() }
+        if CommandLine.arguments.contains("--popover") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.togglePopover() }
+        }
     }
 
     func startTimer() {
         timer?.invalidate()
-        let t = Timer(timeInterval: d.double(forKey: "interval"), repeats: true) { [weak self] _ in
+        let t = Timer(timeInterval: prefs.interval, repeats: true) { [weak self] _ in
             self?.refresh(full: false)
         }
         t.tolerance = 0.5 // biarkan macOS menggabungkan wakeup → hemat energi
@@ -432,53 +780,145 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if full || tick % 5 == 0 { bat = batteryInfo() }
         updateBar()
         if menuOpen { updateRows() }
+        // Metrik live untuk SwiftUI hanya dikirim saat popover atau jendela Pengaturan terlihat
+        let popoverVisible = popoverLoaded && popover.isShown
+        if popoverVisible || settingsVisible { pushLive() }
+        // Daftar proses terberat di popover ikut diperbarui tiap tick, hanya selama popover terbuka
+        if popoverVisible { LiveMetrics.shared.refreshProcesses() }
+    }
+
+    var memPct: Double { Double(mem.used) / Double(max(mem.total, 1)) * 100 }
+
+    func metricValues() -> MetricValues {
+        MetricValues(cpu: cpuPct, memPercent: memPct, memUsed: mem.used, memTotal: mem.total,
+                     disk: disk ?? .unknown, up: rate.up, down: rate.down, bat: bat)
+    }
+
+    /// Kirim metrik terakhir ke LiveMetrics (popover & pratinjau di Pengaturan)
+    func pushLive() {
+        LiveMetrics.shared.update(cpu: cpuPct, memUsed: mem.used, memTotal: mem.total,
+                                  disk: disk ?? .unknown, netUp: rate.up, netDown: rate.down, bat: bat)
     }
 
     // MARK: menu bar
 
     func updateBar() {
-        let memPct = Double(mem.used) / Double(max(mem.total, 1)) * 100
-        let compact = d.bool(forKey: "compact")
-        var cols: [Col] = []
-        var items: [CompactItem] = []
-
-        if d.bool(forKey: "showCPU") {
-            let v = String(format: "%.0f%%", cpuPct)
-            cols.append(Col(top: "CPU", bottom: v, topIsLabel: true, template: "99%"))
-            items.append(CompactItem(symbol: "cpu", text: v, template: "99%"))
-        }
-        if d.bool(forKey: "showRAM") {
-            let v = String(format: "%.0f%%", memPct)
-            cols.append(Col(top: "RAM", bottom: v, topIsLabel: true, template: "99%"))
-            items.append(CompactItem(symbol: "memorychip", text: v, template: "99%"))
-        }
-        if d.bool(forKey: "showDisk"), let dk = disk {
-            let v = String(format: "%.0fGB", gbDec(dk.total - dk.used)) // sisa ruang
-            cols.append(Col(top: "SSD", bottom: v, topIsLabel: true, template: "")) // jarang berubah → tanpa kunci lebar
-            items.append(CompactItem(symbol: "internaldrive", text: v, template: "")) // jarang berubah → tanpa kunci lebar
-        }
-        if d.bool(forKey: "showNet") {
-            let up = fmtRate(rate.up, short: true), dn = fmtRate(rate.down, short: true)
-            cols.append(Col(top: "↑" + up, bottom: "↓" + dn, topIsLabel: false, template: "↓999.9K"))
-            items.append(CompactItem(symbol: "arrow.up.arrow.down", text: "↓" + dn, template: "↓99.9K")) // template lebih pendek supaya tidak ada ruang kosong besar sebelum baterai
-        }
-        if d.bool(forKey: "showBat"), let b = bat {
-            let v = (b.onAC ? "⚡" : "") + "\(b.percent)%"
-            cols.append(Col(top: "BAT", bottom: v, topIsLabel: true, template: "⚡99%"))
-            items.append(CompactItem(symbol: b.onAC ? "battery.100.bolt" : "battery.100",
-                                     text: "\(b.percent)%", template: "99%"))
-        }
-
         guard let button = statusItem.button else { return }
-        if cols.isEmpty {
+        // Gaya glyph dengan warna peringatan bukan template, jadi tinta mengikuti tampilan menu bar
+        let dark = button.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let layout = IndicatorLayout(prefs, metricValues(), dark: dark)
+        // Angka sama dengan tick sebelumnya → tidak perlu menggambar ulang NSImage
+        guard layout.key != lastBarKey else { return }
+        lastBarKey = layout.key
+
+        let oldRegions = regions, oldSize = barImageSize
+        if let r = layout.render() {
+            button.image = r.image
+            regions = r.regions
+            barImageSize = r.image.size
+        } else {
             // semua metrik dimatikan → tampilkan ikon kecil saja supaya menu tetap bisa dibuka
             button.image = NSImage(systemSymbolName: "gauge", accessibilityDescription: "LiteMonitor")
+            regions = []
+            barImageSize = .zero
+        }
+        if prefs.style.isGlyph {
+            let v = metricValues()
+            button.setAccessibilityLabel(GlyphRenderer.accessibilitySummary(GlyphRenderer.visibleKinds(prefs, v), v))
         } else {
-            button.image = compact ? renderCompact(items) : renderFull(cols)
+            button.setAccessibilityLabel("LiteMonitor")
+        }
+        // Persegi tooltip dipasang ulang setelah tombol menyesuaikan lebar gambar baru
+        if regions != oldRegions || barImageSize != oldSize {
+            DispatchQueue.main.async { [weak self] in self?.refreshToolTips() }
+        }
+    }
+
+    @objc func statusItemClicked(_ sender: NSStatusBarButton) {
+        let event = NSApp.currentEvent
+        if event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true || prefs.leftClickMenu {
+            showMenu()
+        } else {
+            // Klik per bagian (gaya glyph): posisi klik menentukan bagian popover yang disorot
+            var focus: MetricKind?
+            if prefs.style.isGlyph, prefs.glyph.clickRegions, let e = event {
+                focus = region(at: sender.convert(e.locationInWindow, from: nil), in: sender)
+            }
+            togglePopover(focus: focus)
+        }
+    }
+
+    /// Titik di tombol status → koordinat gambar (y ke bawah, gambar berada di tengah tombol) → bagian glyph
+    func region(at p: NSPoint, in view: NSView) -> MetricKind? {
+        let b = view.bounds
+        let ox = (b.width - barImageSize.width) / 2
+        let oy = (b.height - barImageSize.height) / 2
+        let pt = CGPoint(x: p.x - ox, y: (view.isFlipped ? p.y : b.height - p.y) - oy)
+        return regions.first { $0.contains(pt) }?.kind
+    }
+
+    /// Tooltip per bagian: satu persegi tooltip per bagian glyph, teksnya diminta saat akan tampil
+    /// supaya angkanya selalu terbaru.
+    func refreshToolTips() {
+        guard let btn = statusItem.button else { return }
+        btn.removeAllToolTips()
+        guard prefs.style.isGlyph, prefs.glyph.tooltips, !regions.isEmpty else { return }
+        let b = btn.bounds
+        let ox = (b.width - barImageSize.width) / 2
+        let oy = (b.height - barImageSize.height) / 2
+        for r in regions {
+            for rect in r.rects {
+                let y = btn.isFlipped ? oy + rect.minY : b.height - (oy + rect.maxY)
+                btn.addToolTip(NSRect(x: ox + rect.minX, y: y, width: rect.width, height: rect.height), owner: self, userData: nil)
+            }
+        }
+    }
+
+    func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint, userData data: UnsafeMutableRawPointer?) -> String {
+        guard let k = region(at: point, in: view) else { return "" }
+        return GlyphRenderer.tooltip(k, metricValues())
+    }
+
+    // MARK: popover
+
+    func togglePopover(focus: MetricKind? = nil) {
+        guard let btn = statusItem.button else { return }
+        if popover.isShown {
+            popover.performClose(nil)
+            return
+        }
+        // klik ikon saat popover terbuka: popover sudah ditutup oleh klik itu sendiri → jangan buka lagi
+        if Date().timeIntervalSince(popoverLastClose) < 0.3 { return }
+        LiveMetrics.shared.focus = focus
+        disk = diskInfo(); bat = batteryInfo()
+        pushLive()
+        LiveMetrics.shared.refreshProcesses()
+        popover.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
+        popover.contentViewController?.view.window?.makeKey()
+        NSApp.activate(ignoringOtherApps: true)
+        // .transient tidak selalu menutup popover saat klik indikator menu bar lain atau aplikasi lain,
+        // karena aplikasi menu bar sering tidak benar-benar aktif. Pantau klik global juga.
+        if outsideClickMonitor == nil {
+            outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
+                self?.popover.performClose(nil)
+            }
+        }
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        popoverLastClose = Date()
+        if let m = outsideClickMonitor {
+            NSEvent.removeMonitor(m)
+            outsideClickMonitor = nil
         }
     }
 
     // MARK: menu dropdown
+
+    func showMenu() {
+        statusItem.menu = menu
+        statusItem.button?.performClick(nil)
+    }
 
     func buildMenu() {
         menu.autoenablesItems = false
@@ -496,10 +936,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // submenu: metrik yang tampil di menu bar
         let showMenu = NSMenu()
-        for m in metrics {
-            let it = NSMenuItem(title: m.title, action: #selector(toggleMetric(_:)), keyEquivalent: "")
+        for k in MetricKind.allCases {
+            let it = NSMenuItem(title: k.title, action: #selector(toggleMetric(_:)), keyEquivalent: "")
             it.target = self
-            it.representedObject = m.key
+            it.representedObject = k.rawValue
             showMenu.addItem(it)
             metricItems.append(it)
         }
@@ -507,12 +947,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         showItem.submenu = showMenu
         menu.addItem(showItem)
 
-        compactItem.target = self
-        menu.addItem(compactItem)
+        // submenu: gaya tampilan (menggantikan centang "Mode ringkas" lama)
+        let styleMenu = NSMenu()
+        for st in IndicatorStyle.allCases {
+            let it = NSMenuItem(title: st.title, action: #selector(setStyle(_:)), keyEquivalent: "")
+            it.target = self
+            it.representedObject = st.rawValue
+            styleMenu.addItem(it)
+            styleItems.append(it)
+        }
+        let styleItem = NSMenuItem(title: "Gaya tampilan", action: nil, keyEquivalent: "")
+        styleItem.submenu = styleMenu
+        menu.addItem(styleItem)
 
         // submenu: interval update
         let intMenu = NSMenu()
-        for s in [1.0, 2.0, 5.0] {
+        for s in indicatorIntervals {
             let it = NSMenuItem(title: "\(Int(s)) detik", action: #selector(setInterval(_:)), keyEquivalent: "")
             it.target = self
             it.representedObject = s
@@ -525,6 +975,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         loginItem.target = self
         menu.addItem(loginItem)
+        // Semua pengaturan (gaya, glyph, urutan, isi popover, dll.) ada di satu jendela Pengaturan
+        let settings = NSMenuItem(title: "Pengaturan…", action: #selector(openSettings), keyEquivalent: ",")
+        settings.target = self
+        menu.addItem(settings)
         menu.addItem(.separator())
 
         let am = NSMenuItem(title: "Buka Activity Monitor", action: #selector(openActivityMonitor), keyEquivalent: "")
@@ -538,7 +992,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func updateRows() {
-        let memPct = Double(mem.used) / Double(max(mem.total, 1)) * 100
         cpuRow.title = String(format: "CPU: %.0f%%", cpuPct)
         memRow.title = String(format: "Memori: %.1f dari %.0f GB (%.0f%%)", gib(mem.used), gib(mem.total), memPct)
         if let dk = disk {
@@ -559,11 +1012,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func updateChecks() {
         for it in metricItems {
-            it.state = d.bool(forKey: it.representedObject as? String ?? "") ? .on : .off
+            let k = MetricKind(rawValue: it.representedObject as? String ?? "")
+            it.state = k.map { prefs.isOn($0) } == true ? .on : .off
         }
-        compactItem.state = d.bool(forKey: "compact") ? .on : .off
-        let cur = d.double(forKey: "interval")
-        for it in intervalItems { it.state = (it.representedObject as? Double) == cur ? .on : .off }
+        for it in styleItems { it.state = (it.representedObject as? String) == prefs.style.rawValue ? .on : .off }
+        for it in intervalItems { it.state = (it.representedObject as? Double) == prefs.interval ? .on : .off }
         loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
     }
 
@@ -573,23 +1026,110 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateRows()
         updateChecks()
     }
-    func menuDidClose(_ menu: NSMenu) { menuOpen = false }
+    func menuDidClose(_ menu: NSMenu) {
+        menuOpen = false
+        // Lepas menu lagi agar klik kiri berikutnya kembali membuka popover
+        if menu === self.menu { statusItem.menu = nil }
+    }
+
+    /// Menu bar aplikasi saat jendela Pengaturan terbuka (activation policy .regular). ⌘Q hanya menutup
+    /// jendela Pengaturan supaya indikator tetap jalan; keluar sepenuhnya memakai ⌥⌘Q.
+    func buildMainMenu() {
+        let main = NSMenu()
+
+        let appMenu = NSMenu()
+        appMenu.addItem(NSMenuItem(title: "Tentang LiteMonitor", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: ""))
+        appMenu.addItem(.separator())
+        let settings = NSMenuItem(title: "Pengaturan…", action: #selector(openSettings), keyEquivalent: ",")
+        settings.target = self
+        appMenu.addItem(settings)
+        appMenu.addItem(.separator())
+        appMenu.addItem(NSMenuItem(title: "Sembunyikan LiteMonitor", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h"))
+        appMenu.addItem(.separator())
+        let close = NSMenuItem(title: "Tutup Pengaturan", action: #selector(closeSettings), keyEquivalent: "q")
+        close.target = self
+        appMenu.addItem(close)
+        let quitAll = NSMenuItem(title: "Keluar dari LiteMonitor (indikator juga)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        quitAll.keyEquivalentModifierMask = [.command, .option]
+        appMenu.addItem(quitAll)
+        let appItem = NSMenuItem(title: "LiteMonitor", action: nil, keyEquivalent: "")
+        appItem.submenu = appMenu
+        main.addItem(appItem)
+
+        let win = NSMenu(title: "Jendela")
+        win.addItem(NSMenuItem(title: "Minimalkan", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m"))
+        win.addItem(NSMenuItem(title: "Tutup Jendela", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w"))
+        let winItem = NSMenuItem(title: "Jendela", action: nil, keyEquivalent: "")
+        winItem.submenu = win
+        main.addItem(winItem)
+        NSApp.windowsMenu = win
+
+        NSApp.mainMenu = main
+    }
+
+    // MARK: jendela Pengaturan
+
+    @objc func openSettings() {
+        if popoverLoaded && popover.isShown { popover.performClose(nil) }
+        if settingsWindow == nil {
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 660, height: 640),
+                             styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                             backing: .buffered, defer: false)
+            w.title = "Pengaturan LiteMonitor"
+            w.contentViewController = NSHostingController(rootView: SettingsView())
+            w.setContentSize(NSSize(width: 660, height: 640))
+            w.minSize = NSSize(width: 560, height: 460)
+            w.center()
+            w.setFrameAutosaveName("LiteMonitorSettings") // ukuran & posisi jendela diingat
+            w.isReleasedWhenClosed = false
+            w.delegate = self
+            settingsWindow = w
+        }
+        pushLive()
+        let wasAccessory = NSApp.activationPolicy() != .regular
+        NSApp.setActivationPolicy(.regular) // supaya jendela bisa di depan dan punya menu bar aplikasi
+        settingsWindow?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        // Pindah dari .accessory ke .regular: menu bar aplikasi kadang baru bisa diklik setelah aktivasi berikutnya
+        if wasAccessory { DispatchQueue.main.async { NSApp.activate(ignoringOtherApps: true) } }
+    }
+
+    @objc func closeSettings() { settingsWindow?.performClose(nil) }
+
+    func windowWillClose(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === settingsWindow else { return }
+        NSApp.setActivationPolicy(.accessory) // kembali tanpa ikon di Dock
+    }
+
+    // Jendela muncul lagi (dari minimize / tertimpa jendela lain) → segarkan pratinjau tanpa menunggu tick
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        if settingsVisible { pushLive() }
+    }
+
+    /// Pengaturan berubah → baca ulang, gambar ulang, dan sesuaikan interval timer
+    @objc func indicatorSettingsChanged() {
+        prefs = IndicatorPrefs.load(d)
+        lastBarKey = nil
+        updateBar()
+        refreshToolTips()
+        updateChecks()
+        if timer?.timeInterval != prefs.interval { startTimer() }
+    }
 
     // MARK: aksi
 
+    /// Perubahan dari menu klik kanan lewat store yang sama dengan jendela Pengaturan, supaya keduanya sinkron
     @objc func toggleMetric(_ s: NSMenuItem) {
-        guard let k = s.representedObject as? String else { return }
-        d.set(!d.bool(forKey: k), forKey: k)
-        updateChecks(); updateBar()
+        guard let k = MetricKind(rawValue: s.representedObject as? String ?? "") else { return }
+        IndicatorSettingsStore.shared.prefs.set(k, !prefs.isOn(k))
     }
-    @objc func toggleCompact() {
-        d.set(!d.bool(forKey: "compact"), forKey: "compact")
-        updateChecks(); updateBar()
+    @objc func setStyle(_ s: NSMenuItem) {
+        guard let st = IndicatorStyle(rawValue: s.representedObject as? String ?? "") else { return }
+        IndicatorSettingsStore.shared.prefs.style = st
     }
     @objc func setInterval(_ s: NSMenuItem) {
         guard let v = s.representedObject as? Double else { return }
-        d.set(v, forKey: "interval")
-        updateChecks(); startTimer()
+        IndicatorSettingsStore.shared.prefs.interval = v
     }
     @objc func toggleLogin() {
         do {

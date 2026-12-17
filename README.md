@@ -1,7 +1,9 @@
 # LiteMonitor
 
 Indikator sistem **ringan** untuk menu bar macOS: CPU, RAM, SSD, jaringan, dan baterai.
-Dibuat dengan Swift + AppKit murni, satu file sumber, tanpa dependensi.
+Dibuat dengan Swift + AppKit (popover & Pengaturan memakai SwiftUI), tanpa dependensi.
+Sejak v1.4.0 tampilan indikator, popover, dan halaman Pengaturannya mengikuti indikator MoleApp
+(khusus fitur monitor; fitur pembersih/penghapus Mole tidak ikut).
 
 ![Menu LiteMonitor](docs/screenshots/menu.png)
 
@@ -12,8 +14,21 @@ Dibuat dengan Swift + AppKit murni, satu file sumber, tanpa dependensi.
 ## Fitur
 
 - CPU, memori (cara hitung sama seperti Activity Monitor), sisa SSD, kecepatan jaringan, baterai
-- **Mode normal** (2 baris) atau **mode ringkas** (1 baris, paling hemat tempat)
-- Pilih metrik yang tampil di menu bar
+- **4 gaya indikator**:
+  - **Teks 2 baris** (bawaan) atau **teks ringkas** (1 baris, ikon + angka)
+  - **Glyph baris (A)**: bentuk per metrik ala ikon Apple (CPU = cincin/kotak CPU/batang/garis,
+    RAM = garis sejajar/batang sinyal, Internet = kipas busur/batang sinyal, Baterai = horizontal/vertikal/
+    lingkaran/batang lurus, SSD = silinder berisi), satu baris atau **grid dua baris** (lebar ±separuh)
+  - **Glyph tunggal (B)**: cincin + pusat + titik, ±22 pt, aman untuk MacBook bernotch;
+    isi cincin, pusat (busur internet, baterai mini, atau angka CPU/RAM/SSD), dan titik bisa dipilih
+- Pilih metrik yang tampil di menu bar **beserta urutannya**
+- Gaya glyph: klik per bagian membuka popover dengan bagian itu disorot, tooltip angka tepat,
+  warna peringatan (baterai merah, disk oranye, CPU tinggi) dengan ambang yang bisa diatur,
+  opsi lanjutan (persen atau angka core/GB, arah & ambang internet, petir, angka di samping glyph, ukuran, jarak)
+- **Popover klik kiri**: meter CPU/memori/disk, jaringan & baterai, serta **proses terberat menurut CPU
+  dan RAM** (jumlah baris 1–10, nilai persen atau angka). Isinya bisa diatur. Klik kanan tetap membuka menu.
+- **Jendela Pengaturan** (klik kanan → Pengaturan… atau ⌘,) dengan pratinjau indikator live dan tab
+  Indikator, Popover, Aplikasi
 - Interval update 1 / 2 / 5 detik
 - Buka saat login
 - Ikon otomatis mengikuti tema terang/gelap
@@ -55,7 +70,7 @@ cp -R build/LiteMonitor.app /Applications/
 macOS menyembunyikan ikon yang tidak muat, terutama di MacBook dengan notch.
 
 - Tahan **⌘** lalu seret ikon LiteMonitor ke paling kanan, dekat jam.
-- Aktifkan **Mode ringkas**.
+- Pilih gaya **Teks ringkas**, **Glyph baris (grid dua baris)**, atau **Glyph tunggal (B)**.
 - Matikan metrik yang tidak perlu.
 
 ## Update
@@ -85,7 +100,11 @@ defaults delete id.local.litemonitor
 
 ```
 LiteMonitor/
-├── Sources/LiteMonitor/main.swift   # seluruh kode aplikasi
+├── Sources/LiteMonitor/
+│   ├── main.swift                   # sampler metrik, render teks, pengaturan indikator, updater, AppDelegate
+│   ├── MenuBarGlyph.swift           # gaya glyph baris (A) & glyph tunggal (B)
+│   ├── Popover.swift                # popover klik kiri + Pengaturan > Popover
+│   └── Settings.swift               # jendela Pengaturan (Indikator, Popover, Aplikasi)
 ├── Resources/Info.plist             # metadata bundle (.app)
 ├── scripts/
 │   ├── build.sh                     # build → build/LiteMonitor.app
