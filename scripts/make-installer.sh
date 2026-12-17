@@ -1,6 +1,6 @@
 #!/bin/bash
 # Membuat dist/install-LiteMonitor.command: installer satu file
-# (source Swift + Info.plist ditanam di dalamnya, compile di Mac pengguna)
+# (semua source Swift + Info.plist ditanam di dalamnya, compile di Mac pengguna)
 set -e
 cd "$(dirname "$0")/.."
 mkdir -p dist
@@ -43,19 +43,21 @@ cd "$WORK"
 APP="LiteMonitor.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
-# 4. Source code aplikasi
-cat > main.swift <<'SWIFT_EOF'
+# 4. Source code aplikasi (beberapa file Swift)
 HEAD
-cat Sources/LiteMonitor/main.swift
-echo "SWIFT_EOF"
-echo ""
+for f in Sources/LiteMonitor/*.swift; do
+  echo "cat > \"$(basename "$f")\" <<'SWIFT_EOF'"
+  cat "$f"
+  echo "SWIFT_EOF"
+  echo ""
+done
 echo "cat > \"\$APP/Contents/Info.plist\" <<'PLIST'"
 cat Resources/Info.plist
 echo "PLIST"
 cat <<'TAIL'
 
 echo "▶ Compile (± 30 detik)..."
-swiftc -O -swift-version 5 main.swift -o "$APP/Contents/MacOS/LiteMonitor"
+swiftc -O -swift-version 5 *.swift -o "$APP/Contents/MacOS/LiteMonitor"
 
 echo "▶ Codesign (ad-hoc)..."
 codesign --force --sign - "$APP"
@@ -75,6 +77,7 @@ echo ""
 echo "✅ Selesai! LiteMonitor terpasang di: $DEST/$APP"
 echo "   • Lihat ikonnya di menu bar (kanan atas)."
 echo "   • Tahan ⌘ lalu seret ikon ke dekat jam supaya tidak tersembunyi."
+echo "   • Klik kiri ikon = ringkasan, klik kanan = menu & Pengaturan…"
 echo "   • Centang 'Buka saat login' di menu ikon agar otomatis jalan."
 echo ""
 read -n 1 -s -r -p "Tekan tombol apa saja untuk menutup jendela ini..."
